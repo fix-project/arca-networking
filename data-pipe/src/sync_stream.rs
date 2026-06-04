@@ -25,7 +25,7 @@ impl<'a> SyncStream<'a> {
         if buf.is_empty() {
             return Ok(0);
         }
-        write_all(&mut self.pipe, buf);
+        self.pipe.write_all(buf);
         Ok(buf.len())
     }
 
@@ -66,14 +66,6 @@ fn read_exact(pipe: &mut arca_pipe::BidirectionalPipe, buf: &mut [u8]) -> usize 
     filled
 }
 
-fn write_all<W: Write>(pipe: &mut W, mut src: &[u8]) {
-    while !src.is_empty() {
-        match pipe.write(src) {
-            Ok(n) => src = &src[n..],
-            Err(PipeError::WouldBlock) => {}
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
