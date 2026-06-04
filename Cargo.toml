@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = [
+    "pipe",
+    "control",
+    "monitor",
+    "data-pipe",
+    "test",
+]
