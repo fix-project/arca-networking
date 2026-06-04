@@ -18,8 +18,8 @@ region. One ring carries bytes Arca→Linux (outgoing), the other Linux→Arca
 ```
   Arca                shared memory               Monitor
   ────                ─────────────               ───────
-  SyncStream ──write──► Ring A (A→B) ──read──► tcp_to_pipe / TcpStream
-  SyncStream ◄──read──  Ring B (B→A) ◄──write── pipe_to_tcp / TcpStream
+  SyncStream ──write──► Ring A (A→B) ──read──► pipe_to_tcp → TcpStream
+  SyncStream ◄──read──  Ring B (B→A) ◄──write── tcp_to_pipe ← TcpStream
 ```
 
 ---
@@ -109,9 +109,13 @@ propagation.
 
 ### 3.1 Internal helpers
 
-**`write_all(pipe, src)`**
-Writes every byte of `src` into the pipe. Loops on `WouldBlock` (ring full) 
-until all bytes are written. No partial writes are returned to the caller.
+**`Write::write_all(src)`** — default method on the `Write` trait (`pipe/src/traits.rs`)
+Writes every byte of `src` into the pipe. Loops on `WouldBlock` (ring full)
+with `spin_loop()` until all bytes are written. Used by `SyncStream::send`.
+
+**`async write_all(pipe, src)`** — internal to `async_stream.rs`
+Same contract as above but calls `yield_now().await` on `WouldBlock` instead
+of spinning, so the async executor can make progress on other tasks.
 
 **`read_exact(pipe, buf)`**
 Fills `buf` completely by looping on `WouldBlock` (ring empty). Breaks
@@ -151,6 +155,7 @@ early only when the ring is empty **and** `is_peer_write_closed()` is true (EOF)
 arca-networking/
 ├── pipe/                   # ring buffers, BidirectionalPipe
 │   └── src/
+│       ├── traits.rs       #   Read, Write traits; Write::write_all default
 │       ├── ring.rs         #   RingHeader (cursors + close flags), RingData
 │       ├── ring_producer.rs#   RingProducer — write, close_writer, is_reader_closed
 │       ├── ring_consumer.rs#   RingConsumer — read, close_reader, is_writer_closed

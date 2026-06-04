@@ -92,11 +92,12 @@ In both cases the lifecycle is the same five steps:
 
 2. Allocate   Monitor:
                  • picks a connection_id        (monotonic, §6)
-                 • picks a pipe_id              (today: == connection_id)
                  • allocates an SHM region of
                    BidirectionalPipe::required_size(ring_size) bytes
-                 • registers (pipe_id → region) in the SHM table
-              No bytes are written into the rings yet.
+                   via Box::new_zeroed_slice_in(BuddyAllocator) — zero-
+                   initialised so both sides start with empty rings
+                 • computes shm_offset = BuddyAllocator.to_offset(ptr)
+              No application bytes are written into the rings yet.
 
 3. Inform     Monitor encodes the just-allocated handles into a
               ConnectionReady{ listener_id, connection_id, pipe }
@@ -104,39 +105,59 @@ In both cases the lifecycle is the same five steps:
               IncomingConnection (inbound), always echoing Arca's `request_id`
               on those replies.
 
-4. Attach     Arca decodes ConnectionReady, looks up pipe_id in the same
-              SHM table, and constructs its half of the pipe:
+4. Attach     Arca decodes ConnectionReady and reconstructs the SHM pointer:
+                ptr = BuddyAllocator.from_offset(shm_offset)
+              Both sides share the same physical memory; BuddyAllocator
+              on each side has a different virtual base but the same offset
+              maps to the same pages. Arca then constructs its half:
                 BidirectionalPipe::new(region, ring_size, Side::A)
-              The monitor's I/O thread already holds Side::B.
+              The monitor already holds Side::B.
 
 5. Pump       Per-session data path: move bytes between the rings and the
               kernel `TcpStream`. The control protocol's job for this session
               is done until teardown.
 ```
 
-**Ordering matters.** The SHM region must be allocated and registered
-**before** the `ConnectionReady` frame is written. Otherwise Arca can
-decode the payload, look up `pipe_id`, and find nothing — or worse, find
-a stale region. The current single-threaded monitor enforces this
-naturally (allocate → encode → write happen in that order on one stack).
-A future multi-threaded monitor must keep the same happens-before edge.
+**Ordering matters.** The SHM region must be allocated **before** the
+`ConnectionReady` frame is written — allocate → encode → write on one
+stack. Arca cannot see `shm_offset` until it reads the frame, so it will
+always call `from_offset` on a region that is already initialised.
+A future multi-threaded monitor must preserve this happens-before edge.
 
-**How Arca resolves `pipe_id` to a real SHM region** is intentionally not
-specified by the protocol. Both sides share an external registry — an
-SHM name table, a hypervisor handle table, whatever the platform offers —
-keyed by `pipe_id`. The protocol just gives each region a stable name.
+**How Arca resolves `shm_offset` to a pointer:** both sides call
+`BuddyAllocator.from_offset(shm_offset)`. The monitor's host virtual base
+and Arca's guest virtual base differ, but `from_offset` adds the caller's
+own base, so both arrive at a pointer into the same physical memory. No
+external registry or SHM name table is needed.
 
 ### Teardown
 
-Currently undefined — see §9. When a session ends, nothing reclaims the
-SHM region. Real production needs `CloseRequest{conn_id}` /
-`PeerClosed{conn_id}` plus a "release `pipe_id`" step on both sides;
-until those land, sessions leak.
+Half-close is propagated by the monitor's relay functions:
+
+- `tcp_to_pipe`: on TCP EOF → `pipe.close_write()` (no more data for Arca).
+- `tcp_to_pipe`: if Arca closed its read side (`is_peer_read_closed()`) →
+  `pipe.close_write()` + `tcp.shutdown(Read)`.
+- `pipe_to_tcp`: on pipe `WouldBlock` when Arca closed its write side
+  (`is_peer_write_closed()`) → `pipe.close_read()` + `tcp.shutdown(Write)`.
+
+When the pipe is fully closed (`pipe.is_closed()`), `event_loop` sets
+`Connection.shm = None`, dropping the `Box<[u8], BuddyAllocator>` and
+returning the SHM region to the buddy allocator. The `Connection` (and
+its TCP socket) stays in the map until OS-level teardown completes.
+Full `Connection` removal and `connection_id` reuse require a future
+`CloseRequest` / `PeerClosed` message pair (see §9).
 
 ### Status of the current implementation
 
-Step 2 (Allocate) is **stubbed**: `Monitor::dispatch_request` and
-`Monitor::poll_accepts` write `DataPipeInfo::new(connection_id, default_ring_size)` into the reply without allocating SHM; `pipe_id` is just `connection_id` as a placeholder. Step 4 (Attach) is part of the data-protocol layer and is not exercised by the control crate’s tests yet. Once a real SHM allocator exists, `pipe_id` can diverge from `connection_id`; nothing else on the wire changes for that alone.
+Steps 2, 3, and 5 are fully implemented on the monitor side.
+`Monitor::dispatch_request` and `Monitor::poll_accepts` allocate a
+zero-initialised SHM region via `Box::new_zeroed_slice_in(BuddyAllocator)`,
+compute `shm_offset = BuddyAllocator.to_offset(ptr)`, and embed it in
+`DataPipeInfo` (Steps 2–3). The monitor’s `event_loop` runs
+`tcp_to_pipe` / `pipe_to_tcp` on every live connection each iteration
+(Step 5). Step 4 (Arca-side attach: calling `BuddyAllocator.from_offset`
+and constructing `Side::A`) is part of the Arca kernel networking layer
+and is not yet implemented.
 
 ---
 
@@ -176,8 +197,8 @@ new message type or an extra header byte.
 | 1    | `ListenRequest`      | Arca → Linux | `Endpoint` (6 B)      | Bind and listen. |
 | 2    | `ListenOk`           | Linux → Arca | `ListenerReady` (4 B) | Reply to `ListenRequest`. |
 | 3    | `ConnectRequest`     | Arca → Linux | `Endpoint` (6 B)      | Outbound connect. |
-| 4    | `ConnectOk`          | Linux → Arca | `ConnectionReady` (20 B) | Reply to `ConnectRequest`. `listener_id == 0`. |
-| 5    | `IncomingConnection` | Linux → Arca | `ConnectionReady` (20 B) | Reply to `AcceptRequest`. `listener_id != 0`. Same `request_id` as the wait. |
+| 4    | `ConnectOk`          | Linux → Arca | `ConnectionReady` (24 B) | Reply to `ConnectRequest`. `listener_id == 0`. |
+| 5    | `IncomingConnection` | Linux → Arca | `ConnectionReady` (24 B) | Reply to `AcceptRequest`. `listener_id != 0`. Same `request_id` as the wait. |
 | 6    | `ListenErr`          | Linux → Arca | `ErrPayload` (4 B)    | Reply to `ListenRequest`. |
 | 7    | `ConnectErr`         | Linux → Arca | `ErrPayload` (4 B)    | Reply to `ConnectRequest`. |
 | 8    | `AcceptRequest`      | Arca → Linux | `AcceptListenerId` (4 B) | Wait for next inbound on this `listener_id` (see §5). |
@@ -208,19 +229,19 @@ All fields little-endian, fixed offsets, no padding.
 0..4   code  (u32, Linux errno or 1 for "unknown")
 ```
 
-**`DataPipeInfo` (12 B)** — shared by both `ConnectOk` and `IncomingConnection`.
+**`DataPipeInfo` (16 B)** — shared by both `ConnectOk` and `IncomingConnection`.
 ```
-0..4   pipe_id     (u32, opaque handle agreed by both sides)
-4..12  ring_size   (u64, per-direction ring capacity in bytes)
+0..8   shm_offset  (u64, BuddyAllocator.to_offset(ptr) — pass to from_offset() to get a pointer)
+8..16  ring_size   (u64, per-direction ring capacity in bytes)
 ```
 The total shared-memory size for this pipe is
 `BidirectionalPipe::required_size(ring_size)` — derived, not transmitted.
 
-**`ConnectionReady` (20 B)**
+**`ConnectionReady` (24 B)**
 ```
 0..4   listener_id    (u32, 0 == outbound connection)
 4..8   connection_id  (u32, monitor-allocated)
-8..20  data_pipe_info (12 B, layout above)
+8..24  data_pipe_info (16 B, layout above)
 ```
 
 ---
@@ -235,11 +256,12 @@ The total shared-memory size for this pipe is
     ├──────────────────────────────────────►│  TcpStream::connect(ep)
     │                                       │  (kernel handshake)
     │                                       │  allocate connection_id
-    │                                       │  allocate SHM region, pick pipe_id   ← data pipe born here (§2)
+    │                                       │  Box::new_zeroed_slice_in(BuddyAllocator)  ← data pipe born here (§2)
+    │                                       │  shm_offset = BuddyAllocator.to_offset(ptr)
     │  ConnectOk{rid=N, ConnectionReady}    │
     │◄──────────────────────────────────────┤
-    │  attach to SHM via pipe_id            │
-    │   (Side::A)                           │   (monitor already holds Side::B)
+    │  BuddyAllocator.from_offset(shm_offset)│
+    │   → BidirectionalPipe(Side::A)        │   (monitor already holds Side::B)
     │                                       │
     ▼                                       ▼
   ArcaTcpStream                       monitor.connection(id) is live
@@ -263,11 +285,14 @@ no connection or SHM region is allocated.
     │                                       │
     │   ───────── time passes ─────────     │   poll_accepts(): non-blocking
     │                                       │   accept(); on success → reply
-    │                                       │   allocate connection_id, SHM…  ← data pipe born here (§2)
+    │                                       │   allocate connection_id         ← data pipe born here (§2)
+    │                                       │   Box::new_zeroed_slice_in(BuddyAllocator)
+    │                                       │   shm_offset = BuddyAllocator.to_offset(ptr)
     │  IncomingConnection{rid=M,            │
-    │      listener_id=L, conn_id=C, pipe}    │
+    │      listener_id=L, conn_id=C, pipe}  │
     │◄──────────────────────────────────────┤
-    │  attach to SHM via pipe_id (Side::A)  │
+    │  BuddyAllocator.from_offset(shm_offset)│
+    │   → BidirectionalPipe(Side::A)        │
     │                                       │
     ▼                                       ▼
    accept(&listener) returns ArcaTcpStream
@@ -350,10 +375,10 @@ Linux → Arca:  ConnectOk       rid=43   payload: listener_id=0, connection_id=
 
 `request_id == 0` is not used by the protocol today (Arca allocates monotonically from `1`). It remains available as a sentinel if we add monitor-pushed exceptions later.
 
-`pipe_id` (inside `DataPipeInfo`) is currently always equal to
-`connection_id`. They're separate fields so we can decouple them later
-if a SHM allocator hands out pipe regions independently of connection
-identity.
+`shm_offset` (inside `DataPipeInfo`) is the BuddyAllocator byte offset to
+the SHM region backing the pipe — independent of `connection_id`. Both
+sides call `BuddyAllocator.from_offset(shm_offset)` to get a pointer into
+the same physical memory.
 
 All allocators wrap on `u32::MAX` and skip back to `1` so the reserved
 `0` is preserved. Real production code should reuse IDs of closed
@@ -402,12 +427,16 @@ of undelivered frames on Arca.
 
 ## 8. Linux-side I/O thread
 
-The monitor is currently single-threaded. The intended drive loop is:
+The monitor is currently single-threaded. The main drive loop is
+`Monitor::event_loop`, which combines control-frame dispatch with
+per-connection byte relay:
 
 ```rust
 loop {
-    monitor.pump_once(&mut control_pipe)?;
-    // Eventually: pump bytes between live TcpStreams and per-session pipes.
+    monitor.pump_once(&mut control_pipe)?;   // control frames
+    for each live connection:
+        tcp_to_pipe / pipe_to_tcp            // data relay
+        if pipe.is_closed(): free SHM
 }
 ```
 
@@ -442,10 +471,11 @@ shape will likely converge a bit further toward `io_uring`.
 
 In rough priority order, things this iteration intentionally doesn't do:
 
-1. **Connection close / half-close.** Real apps need `shutdown` and EOF
-   propagation. Easiest extension: add `CloseRequest{conn_id}`/`CloseOk`
-   plus an unsolicited `PeerClosed{conn_id, direction}` event. For now,
-   teardown is "drop the data pipe and forget about the connection."
+1. **Full connection teardown.** Half-close is implemented (TCP EOF and
+   pipe close flags propagate via relay; SHM is freed when `pipe.is_closed()`).
+   What's missing is removing the `Connection` from the monitor's map and
+   reusing the `connection_id`. Needs a `CloseRequest{conn_id}` /
+   `PeerClosed{conn_id}` message pair.
 2. **Listener teardown.** Same idea: `CloseListenerRequest{listener_id}`.
 3. **IPv6.** `Endpoint` is fixed at 4 octets. When IPv6 lands, either
    add a sibling type or change `Endpoint` to a length-prefixed form
@@ -455,9 +485,9 @@ In rough priority order, things this iteration intentionally doesn't do:
    mechanism (epoll-style on Linux side, signaling primitive on Arca).
 5. **ID reuse / cleanup.** Listener and connection IDs leak monotonically
    today.
-6. **Linux→Arca data-pipe allocator integration.** The `pipe_id` field
-   is currently just `connection_id`; real allocation needs a SHM
-   manager that hands out distinct pipe regions.
+6. **Arca-side data-pipe attach.** The monitor allocates SHM and sends
+   `shm_offset`; the Arca kernel networking layer needs to call
+   `BuddyAllocator.from_offset(shm_offset)` and construct `Side::A`.
 7. **Shared file mapping** (notes file): "ask Linux to open `path`,
    return a pointer/length into shared memory." Same control/data split
    as TCP, different verb. Easy follow-on once the existing path is
@@ -473,6 +503,7 @@ arca-networking/
 ├── control/               # arca-control — wire types, codec, ArcaSession
 │   └── src/
 │       ├── protocol.rs    #   wire types + payload encodings
+│       ├── message.rs     #   ControlRequest / ControlReply enums + to_frame / try_from
 │       ├── codec.rs       #   read_frame / write_frame / FrameReadBuf
 │       ├── arca_side.rs   #   ArcaSession, ArcaTcpListener, ArcaTcpStream
 │       └── lib.rs
@@ -496,7 +527,7 @@ let inbound  = sess.accept(&listener)?;        // ArcaTcpStream
 
 let outbound = sess.connect(Endpoint::new([8, 8, 8, 8], 443))?; // ArcaTcpStream
 
-// inbound.pipe()  ──► DataPipeInfo { pipe_id, ring_size }
+// inbound.pipe()  ──► DataPipeInfo { shm_offset, ring_size }
 // then attach your per-session pipe / byte layer for read/write.
 ```
 
