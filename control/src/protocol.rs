@@ -138,19 +138,20 @@ impl Endpoint {
 
 /// How Arca finds the per-connection data pipe.
 ///
-/// Layout on the wire (16 bytes): `pipe_id` (u64 LE) then `ring_size` (u64 LE).
+/// Layout on the wire (16 bytes): `shm_offset` (u64 LE) then `ring_size` (u64 LE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataPipeInfo {
-    /// Opaque handle agreed by both sides (e.g., index into a SHM table).
-    pub pipe_id: u64,
+    /// BuddyAllocator offset from the allocator base to the SHM region backing
+    /// this pipe. Pass to `BuddyAllocator.from_offset()` to get a pointer.
+    pub shm_offset: u64,
     /// Per-direction ring capacity in bytes (same value passed to
     /// [`BidirectionalPipe::new`]).
     pub ring_size: u64,
 }
 
 impl DataPipeInfo {
-    pub fn new(pipe_id: u64, ring_size: u64) -> Self {
-        Self { pipe_id, ring_size }
+    pub fn new(shm_offset: u64, ring_size: u64) -> Self {
+        Self { shm_offset, ring_size }
     }
 
     /// Total shared-memory bytes the receiver must map for this pipe.

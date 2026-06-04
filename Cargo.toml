@@ -4,5 +4,6 @@ members = [
     "pipe",
     "control",
     "monitor",
+    "data-pipe",
     "test",
 ]

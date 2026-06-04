@@ -1,3 +1,4 @@
+#![feature(allocator_api)]
 //! Linux-side **monitor**: holds the kernel sockets and translates Arca's
 //! control-protocol requests into real `TcpListener` / `TcpStream` actions.
 //!
@@ -33,7 +34,8 @@ use arca_control::{
     write_frame, CodecError, ConnectionReady, ControlFrame, ControlReply, ControlRequest,
     DataPipeInfo, FrameReadBuf, MessageType,
 };
-use arca_pipe::{Read, Write};
+use arca_pipe::{BidirectionalPipe, Read, SharedMemoryRegion, Side, Write};
+use common::BuddyAllocator;
 
 /// Errno-like code we send to the guest in [`ControlReply::AcceptErr`] when
 /// the request referenced a `listener_id` we don't know about (closest match
@@ -64,13 +66,20 @@ fn io_err_code(e: &io::Error) -> u32 {
     e.raw_os_error().map(|x| x as u32).unwrap_or(1)
 }
 
+/// One live TCP connection plus its data pipe on the monitor side.
+pub struct Connection {
+    pub tcp: TcpStream,
+    /// Owns the SHM allocation backing the BidirectionalPipe. Freed automatically on drop.
+    pub shm: Box<[u8], BuddyAllocator>,
+}
+
 /// Linux-side state machine.
 pub struct Monitor {
     next_listener_id: u32,
     next_connection_id: u32,
     default_ring_size: u64,
     listeners: HashMap<u32, TcpListener>,
-    connections: HashMap<u32, TcpStream>,
+    connections: HashMap<u32, Connection>,
     /// For each listener, FIFO of Arca `request_id`s waiting for a kernel `accept`.
     pending_accepts: HashMap<u32, VecDeque<u32>>,
     control_rx: FrameReadBuf,
@@ -124,16 +133,22 @@ impl Monitor {
                 let reply = match TcpStream::connect(addr) {
                     Ok(stream) => {
                         let id = self.alloc_connection_id();
-                        self.connections.insert(id, stream);
+                        let shm: Box<[u8], BuddyAllocator> = unsafe {
+                            Box::new_zeroed_slice_in(
+                                BidirectionalPipe::required_size(self.default_ring_size) as usize,
+                                BuddyAllocator,
+                            )
+                            .assume_init()
+                        };
+                        let shm_offset =
+                            BuddyAllocator.to_offset(shm.as_ptr() as *const ()) as u64;
+                        self.connections.insert(id, Connection { tcp: stream, shm });
                         ControlReply::ConnectOk {
                             request_id: rid,
                             ready: ConnectionReady {
                                 listener_id: 0,
                                 connection_id: id,
-                                // TODO: allocate real SHM region of size
-                                // BidirectionalPipe::required_size(self.default_ring_size)
-                                // and pass the returned handle here instead of `id as u64`.
-                                pipe: DataPipeInfo::new(id as u64, self.default_ring_size),
+                                pipe: DataPipeInfo::new(shm_offset, self.default_ring_size),
                             },
                         }
                     }
@@ -176,16 +191,22 @@ impl Monitor {
                         continue;
                     };
                     let cid = self.alloc_connection_id();
-                    self.connections.insert(cid, stream);
+                    let shm: Box<[u8], BuddyAllocator> = unsafe {
+                        Box::new_zeroed_slice_in(
+                            BidirectionalPipe::required_size(self.default_ring_size) as usize,
+                            BuddyAllocator,
+                        )
+                        .assume_init()
+                    };
+                    let shm_offset =
+                        BuddyAllocator.to_offset(shm.as_ptr() as *const ()) as u64;
+                    self.connections.insert(cid, Connection { tcp: stream, shm });
                     let reply = ControlReply::AcceptOk {
                         request_id: rid,
                         ready: ConnectionReady {
                             listener_id: lid,
                             connection_id: cid,
-                            // TODO: allocate real SHM region of size
-                            // BidirectionalPipe::required_size(self.default_ring_size)
-                            // and pass the returned handle here instead of `cid as u64`.
-                            pipe: DataPipeInfo::new(cid as u64, self.default_ring_size),
+                            pipe: DataPipeInfo::new(shm_offset, self.default_ring_size),
                         },
                     };
                     write_frame(transport, &reply.to_frame())?;
@@ -273,7 +294,27 @@ impl Monitor {
 
     /// Borrow a live connection's `TcpStream` for the byte pump.
     pub fn connection(&mut self, id: u32) -> Option<&mut TcpStream> {
-        self.connections.get_mut(&id)
+        self.connections.get_mut(&id).map(|c| &mut c.tcp)
+    }
+
+    /// Main event loop: pumps control frames and relays bytes between each
+    /// live TcpStream and its data pipe until an error occurs.
+    pub fn event_loop<T: Read + Write>(&mut self, control_pipe: &mut T) -> Result<(), MonitorError> {
+        loop {
+            self.pump_once(control_pipe)?;
+            for (_, conn) in &mut self.connections {
+                let region = unsafe {
+                    SharedMemoryRegion::from_raw(
+                        conn.shm.as_ptr() as *mut u8,
+                        conn.shm.len() as u64,
+                    )
+                };
+                let mut pipe = BidirectionalPipe::new(&region, self.default_ring_size, Side::B);
+                tcp_to_pipe(&mut conn.tcp, &mut pipe).ok();
+                pipe_to_tcp(&mut conn.tcp, &mut pipe).ok();
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// Borrow a live listener (mostly for tests / introspection).
@@ -592,6 +633,10 @@ mod tests {
 
     #[test]
     fn tcp_to_pipe_reads_from_tcp() {
+        const RING: u64 = 64;
+        #[repr(align(8))]
+        struct Mem([u8; BidirectionalPipe::required_size(RING) as usize]);
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
@@ -601,10 +646,19 @@ mod tests {
 
         let mut tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
         thread::sleep(Duration::from_millis(20));
-        let mut out = VecWriter(Vec::new());
-        let n = relay::tcp_to_pipe(&mut tcp, &mut out).unwrap();
+
+        let mut mem = Mem([0u8; BidirectionalPipe::required_size(RING) as usize]);
+        let region = unsafe { SharedMemoryRegion::from_raw(mem.0.as_mut_ptr(), mem.0.len() as u64) };
+        let mut pipe_b = BidirectionalPipe::new(&region, RING, Side::B);
+        let n = relay::tcp_to_pipe(&mut tcp, &mut pipe_b).unwrap();
         assert_eq!(n, 2);
-        assert_eq!(out.0, b"hi");
+
+        // Side::A is what Arca would use; read back to verify bytes arrived in the ring.
+        let mut pipe_a = BidirectionalPipe::new(&region, RING, Side::A);
+        let mut out = [0u8; 2];
+        pipe_a.read(&mut out).unwrap();
+        assert_eq!(&out, b"hi");
+
         server.join().unwrap();
     }
 }

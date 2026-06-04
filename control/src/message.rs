@@ -241,7 +241,7 @@ fn write_endpoint(out: &mut [u8], ep: &Endpoint) -> usize {
 fn write_ready(out: &mut [u8], r: &ConnectionReady) -> usize {
     out[..4].copy_from_slice(&r.listener_id.to_le_bytes());
     out[4..8].copy_from_slice(&r.connection_id.to_le_bytes());
-    out[8..16].copy_from_slice(&r.pipe.pipe_id.to_le_bytes());
+    out[8..16].copy_from_slice(&r.pipe.shm_offset.to_le_bytes());
     out[16..24].copy_from_slice(&r.pipe.ring_size.to_le_bytes());
     24
 }

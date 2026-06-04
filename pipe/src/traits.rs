@@ -22,4 +22,14 @@ pub trait Write {
     /// Returns `Ok(n)` where `n > 0` is the number of bytes written,
     /// or `Err(WouldBlock)` if the ring is currently full.
     fn write(&mut self, buf: &[u8]) -> Result<usize, PipeError>;
+
+    /// Write all bytes in `src`, spinning on `WouldBlock` until every byte is written.
+    fn write_all(&mut self, mut src: &[u8]) {
+        while !src.is_empty() {
+            match self.write(src) {
+                Ok(n) => src = &src[n..],
+                Err(PipeError::WouldBlock) => core::hint::spin_loop(),
+            }
+        }
+    }
 }

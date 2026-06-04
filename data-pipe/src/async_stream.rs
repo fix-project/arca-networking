@@ -8,13 +8,14 @@ pub enum StreamError {
 }
 
 pub struct AsyncStream<'a> {
-    pub conn_id: u32,
+    /// BuddyAllocator offset of the SHM region backing this pipe.
+    pub shm_offset: u64,
     pipe: BidirectionalPipe<'a>,
 }
 
 impl<'a> AsyncStream<'a> {
-    pub fn from_pipe(conn_id: u32, pipe: BidirectionalPipe<'a>) -> Self {
-        Self { conn_id, pipe }
+    pub fn from_pipe(shm_offset: u64, pipe: BidirectionalPipe<'a>) -> Self {
+        Self { shm_offset, pipe }
     }
 
     /// Write all of `buf` into the pipe, yielding if the ring is full; returns `Err(WriteClosed)` if the peer closed their read side.
