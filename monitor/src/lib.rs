@@ -69,8 +69,10 @@ fn io_err_code(e: &io::Error) -> u32 {
 /// One live TCP connection plus its data pipe on the monitor side.
 pub struct Connection {
     pub tcp: TcpStream,
-    /// Owns the SHM allocation backing the BidirectionalPipe. Freed automatically on drop.
-    pub shm: Box<[u8], BuddyAllocator>,
+    /// Owns the SHM allocation backing the BidirectionalPipe.
+    /// Set to None when the pipe is fully closed to free the region;
+    /// the TCP socket stays alive until the OS-level connection closes.
+    pub shm: Option<Box<[u8], BuddyAllocator>>,
 }
 
 /// Linux-side state machine.
@@ -142,7 +144,7 @@ impl Monitor {
                         };
                         let shm_offset =
                             BuddyAllocator.to_offset(shm.as_ptr() as *const ()) as u64;
-                        self.connections.insert(id, Connection { tcp: stream, shm });
+                        self.connections.insert(id, Connection { tcp: stream, shm: Some(shm) });
                         ControlReply::ConnectOk {
                             request_id: rid,
                             ready: ConnectionReady {
@@ -200,7 +202,7 @@ impl Monitor {
                     };
                     let shm_offset =
                         BuddyAllocator.to_offset(shm.as_ptr() as *const ()) as u64;
-                    self.connections.insert(cid, Connection { tcp: stream, shm });
+                    self.connections.insert(cid, Connection { tcp: stream, shm: Some(shm) });
                     let reply = ControlReply::AcceptOk {
                         request_id: rid,
                         ready: ConnectionReady {
@@ -303,15 +305,18 @@ impl Monitor {
         loop {
             self.pump_once(control_pipe)?;
             for (_, conn) in &mut self.connections {
+                let Some(shm) = &conn.shm else { continue };
                 let region = unsafe {
-                    SharedMemoryRegion::from_raw(
-                        conn.shm.as_ptr() as *mut u8,
-                        conn.shm.len() as u64,
-                    )
+                    SharedMemoryRegion::from_raw(shm.as_ptr() as *mut u8, shm.len() as u64)
                 };
                 let mut pipe = BidirectionalPipe::new(&region, self.default_ring_size, Side::B);
                 tcp_to_pipe(&mut conn.tcp, &mut pipe).ok();
                 pipe_to_tcp(&mut conn.tcp, &mut pipe).ok();
+                if pipe.is_closed() {
+                    // Drop the Box — BuddyAllocator::deallocate runs automatically,
+                    // returning the SHM region to the buddy allocator.
+                    conn.shm = None;
+                }
             }
             std::thread::yield_now();
         }
